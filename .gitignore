@@ -1,0 +1,10 @@
+node_modules/
+spacetimedb/node_modules/
+spacetimedb/dist/
+.omd/
+.factory/
+.wrangler/
+AGENTS.md
+*.swp
+*.log
+.DS_Store

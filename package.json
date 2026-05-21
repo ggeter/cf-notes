@@ -1,0 +1,25 @@
+{
+  "name": "cf-notes",
+  "version": "1.0.0",
+  "description": "",
+  "main": "index.js",
+  "scripts": {
+    "build:module": "spacetime build --module-path spacetimedb --lint-dir=",
+    "generate:bindings": "spacetime generate --lang typescript --out-dir notes-app/src/module_bindings --module-path spacetimedb --build-options='--lint-dir=' --yes",
+    "build:frontend": "esbuild notes-app/src/app.ts --bundle --format=iife --platform=browser --target=es2021 --outfile=notes-app/bundle.js && cp notes-app/bundle.js notes-app/bundle.readable.js",
+    "build": "npm run build:module && npm run generate:bindings && npm run build:frontend",
+    "postinstall": "npm install --prefix spacetimedb --prefer-offline --no-audit",
+    "test": "npm run build"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "spacetimedb": "^2.2.0",
+    "webcrack": "^2.16.0"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.12",
+    "typescript": "~5.6.2"
+  }
+}
