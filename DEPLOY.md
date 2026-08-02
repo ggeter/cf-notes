@@ -123,10 +123,8 @@ GitHub OAuth App callback URL: `https://cf-notes.geterco.workers.dev/auth/callba
 | D1 database | `notes-db` (id `1d219163-1f65-4430-b1e8-e6482f291788`) |
 | Secrets set | `SESSION_SECRET` ✅ · `GITHUB_CLIENT_ID` ✅ · `GITHUB_CLIENT_SECRET` ✅ |
 
-> `GITHUB_CLIENT_ID` is confirmed live (2026-08-02): `/auth/login` 302s to GitHub with the
-> real client ID. `GITHUB_CLIENT_SECRET` was set at the same time; if the first sign-in fails
-> at the callback with "OAuth authorization failed.", re-check it with
-> `wrangler secret put GITHUB_CLIENT_SECRET`.
+> Verified end-to-end in production 2026-08-02: GitHub sign-in round trip, note CRUD,
+> autosave, and share-link toggle all work against the live Worker.
 
 ---
 
