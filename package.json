@@ -4,7 +4,7 @@
   "description": "",
   "main": "index.js",
   "scripts": {
-    "build:frontend": "esbuild notes-app/src/app.ts --bundle --format=iife --platform=browser --target=es2021 --outfile=notes-app/bundle.js && cp notes-app/bundle.js notes-app/bundle.readable.js",
+    "build:frontend": "esbuild notes-app/src/app.ts --bundle --format=iife --platform=browser --target=es2021 --outfile=notes-app/bundle.js",
     "build:assets": "rm -rf dist && mkdir -p dist && cp notes-app/index.html notes-app/bundle.js dist/",
     "build": "npm run build:frontend && npm run build:assets",
     "typecheck:worker": "tsc -p worker/tsconfig.json",

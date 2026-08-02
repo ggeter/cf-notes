@@ -82,7 +82,6 @@ cf-notes/
 └── notes-app/
     ├── index.html                # App shell (sign-in overlay, Share button, editor)
     ├── bundle.js                 # Production bundle (loaded by index.html)
-    ├── bundle.readable.js        # Readable copy of bundle.js
     └── src/
         ├── app.ts                # Frontend source (editor + fetch-based data layer)
         └── api.ts                # Typed API client (fetch wrapper)
@@ -139,7 +138,7 @@ All commands run from project root `/home/ggeter/projects/cf-notes`.
 
 ```bash
 npm run build
-# build:frontend → esbuild notes-app/src/app.ts → notes-app/bundle.js (+ bundle.readable.js)
+# build:frontend → esbuild notes-app/src/app.ts → notes-app/bundle.js
 # build:assets   → assembles ./dist with ONLY index.html + bundle.js (the deployed asset set)
 ```
 
@@ -214,7 +213,7 @@ wrangler d1 execute notes-db --remote --command "SELECT name FROM sqlite_master 
    git add worker/
    git add notes-app/index.html
    git add notes-app/src/
-   git add notes-app/bundle.js notes-app/bundle.readable.js
+   git add notes-app/bundle.js
    ```
 3. **Review**: `git diff --cached --stat && git diff --cached --check`
 4. **Commit**:
