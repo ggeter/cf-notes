@@ -1,0 +1,13 @@
+name = "cf-notes"
+main = "worker/src/index.ts"
+compatibility_date = "2024-11-06"
+
+[assets]
+directory = "./dist"
+binding = "ASSETS"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "notes-db"
+database_id = "1d219163-1f65-4430-b1e8-e6482f291788"
+migrations_dir = "migrations"

@@ -1,17 +1,13 @@
-import { DbConnection } from './module_bindings';
-import type { Note as GeneratedNote } from './module_bindings/types';
+import * as api from './api';
+import { ConflictError, UnauthorizedError } from './api';
+import type { ApiNote, ApiUser, SavePayload } from './api';
 
-const SPACETIMEDB_URI = 'wss://maincloud.spacetimedb.com';
-const DB_NAME = 'notes';
-const TOKEN_KEY = 'notes_token';
-
-type NoteRow = GeneratedNote & { footnotes?: string };
+type NoteRow = ApiNote;
 type TextToken = { type: 'text'; text: string };
 type NoteToken = { type: 'note'; id: string; text: string };
 type DocToken = TextToken | NoteToken;
 type Unit = { type: 'char'; ch: string } | NoteToken;
 type SelectionOffsets = { start: number; end: number };
-type TimestampLike = { microsSinceUnixEpoch: bigint };
 type FootnoteRecord = { id: string; offset: number; text: string };
 
 function requiredElement<T extends HTMLElement>(id: string): T {
@@ -26,10 +22,14 @@ function requiredElement<T extends HTMLElement>(id: string): T {
 
 const notesList = requiredElement<HTMLDivElement>('notes-list');
 const searchInput = requiredElement<HTMLInputElement>('search');
+const sidebar = requiredElement<HTMLDivElement>('sidebar');
+const sidebarToggle = requiredElement<HTMLButtonElement>('sidebar-toggle');
+const sidebarBackdrop = requiredElement<HTMLButtonElement>('sidebar-backdrop');
 const btnNew = requiredElement<HTMLButtonElement>('btn-new');
-const btnSave = requiredElement<HTMLButtonElement>('btn-save');
 const btnDelete = requiredElement<HTMLButtonElement>('btn-delete');
 const editorToolbar = requiredElement<HTMLDivElement>('editor-toolbar');
+const collaborationStatus = requiredElement<HTMLDivElement>('collaboration-status');
+const saveIndicator = requiredElement<HTMLDivElement>('save-indicator');
 const editorForm = requiredElement<HTMLDivElement>('editor-form');
 const noteTitle = requiredElement<HTMLInputElement>('note-title');
 const editor = requiredElement<HTMLDivElement>('note-content');
@@ -42,19 +42,37 @@ const showAllButton = requiredElement<HTMLButtonElement>('showAllButton');
 const modalBackdrop = requiredElement<HTMLDivElement>('modalBackdrop');
 const closeModalButton = requiredElement<HTMLButtonElement>('closeModalButton');
 const allFootnotesList = requiredElement<HTMLDivElement>('allFootnotesList');
+const btnShare = requiredElement<HTMLButtonElement>('btn-share');
+const btnLogout = requiredElement<HTMLButtonElement>('btn-logout');
+const userBadge = requiredElement<HTMLSpanElement>('user-badge');
+const signinScreen = requiredElement<HTMLDivElement>('signin-screen');
 
-let conn: DbConnection | null = null;
-let activeNoteId: bigint | null = null;
+let currentUser: ApiUser | null = null;
+let activeNoteId: number | null = null;
+let activeNoteVersion: number | null = null;
 let allNotes: NoteRow[] = [];
 let doc: DocToken[] = [];
 let nextNoteId = 1;
 let lastSelection: SelectionOffsets = { start: 0, end: 0 };
 let footerRaf = 0;
-let pendingCreate = false;
-let pendingCreateKey: string | null = null;
 let saveInFlight = false;
 let saveResetTimer = 0;
+let autosaveTimer = 0;
+let editingIdleTimer = 0;
 let statusTimer = 0;
+let dirty = false;
+let conflict = false;
+let connected = false;
+let activeIsEditing = false;
+let pendingAutosaveAfterFlight = false;
+let lastSavedKey = '';
+let lastSentSaveKey: string | null = null;
+let sidebarOpen = false;
+
+const AUTOSAVE_DELAY_MS = 900;
+const EDITING_IDLE_MS = 5000;
+const UNTITLED_TITLE = 'Untitled Note';
+const MOBILE_SIDEBAR_QUERY = '(max-width: 760px)';
 
 const historyStack: Array<{
   doc: DocToken[];
@@ -81,25 +99,73 @@ function setStatus(msg: string, type = '') {
   }
 }
 
+function isMobileSidebar() {
+  return window.matchMedia(MOBILE_SIDEBAR_QUERY).matches;
+}
+
+function setSidebarOpen(open: boolean) {
+  sidebarOpen = open && isMobileSidebar();
+  document.body.classList.toggle('sidebar-open', sidebarOpen);
+  sidebarToggle.setAttribute('aria-expanded', String(sidebarOpen));
+  sidebarToggle.setAttribute('aria-label', sidebarOpen ? 'Close notes' : 'Open notes');
+  sidebarBackdrop.hidden = !sidebarOpen;
+
+  if (sidebarOpen) {
+    sidebar.focus({ preventScroll: true });
+  }
+}
+
+function setSaveIndicator(message: string, type = '') {
+  saveIndicator.textContent = message;
+  saveIndicator.className = type;
+}
+
+function updateSaveIndicator() {
+  if (conflict) {
+    setSaveIndicator('Conflict: reload before saving', 'error');
+    return;
+  }
+
+  if (!connected) {
+    setSaveIndicator('Offline', 'error');
+    return;
+  }
+
+  if (saveInFlight) {
+    setSaveIndicator('Saving changes...', 'saving');
+    return;
+  }
+
+  if (dirty) {
+    setSaveIndicator('Unsaved changes', 'warning');
+    return;
+  }
+
+  if (!editorForm.classList.contains('hidden')) {
+    setSaveIndicator('All changes saved', 'success');
+    return;
+  }
+
+  setSaveIndicator('', '');
+}
+
 function setSaveInFlight(inFlight: boolean) {
   window.clearTimeout(saveResetTimer);
   saveInFlight = inFlight;
-  btnSave.disabled = inFlight;
+  updateSaveIndicator();
 
   if (inFlight) {
     saveResetTimer = window.setTimeout(() => {
       saveInFlight = false;
-      pendingCreate = false;
-      pendingCreateKey = null;
-      btnSave.disabled = false;
+      pendingAutosaveAfterFlight = false;
+      setStatus('Save timed out. Changes will retry when you keep editing.', 'error');
+      updateSaveIndicator();
     }, 15000);
   }
 }
 
-function formatDate(ts: TimestampLike) {
-  const ms = Number(ts.microsSinceUnixEpoch / 1000n);
-
-  return new Date(ms).toLocaleDateString(undefined, {
+function formatDate(ts: number) {
+  return new Date(ts).toLocaleDateString(undefined, {
     month: 'short',
     day: 'numeric',
     year: 'numeric',
@@ -636,6 +702,7 @@ function undo() {
   });
 
   restoreSnapshot(historyStack.pop()!);
+  markDirty();
 }
 
 function redo() {
@@ -650,6 +717,7 @@ function redo() {
   });
 
   restoreSnapshot(redoStack.pop()!);
+  markDirty();
 }
 
 function commitUnits(units: Unit[], selectionStart: number, selectionEnd: number) {
@@ -675,6 +743,7 @@ function replaceSelectionWithText(text: string) {
 
   const newCursor = selection.start + normalized.length;
   commitUnits(units, newCursor, newCursor);
+  markDirty();
 }
 
 function deleteRange(start: number, end: number) {
@@ -687,6 +756,7 @@ function deleteRange(start: number, end: number) {
   saveHistory();
   units.splice(start, end - start);
   commitUnits(units, start, start);
+  markDirty();
 }
 
 function deleteBackward() {
@@ -737,6 +807,7 @@ function deleteNoteById(id: string) {
   units.splice(index, 1);
   doc = unitsToDoc(units);
   renderDocument(mapAfterDelete(selection.start), mapAfterDelete(selection.end));
+  markDirty();
 }
 
 function updateFooterSoon() {
@@ -981,6 +1052,9 @@ function showEditor(show: boolean) {
   } else {
     updateFooterSoon();
   }
+
+  updateSaveIndicator();
+  renderShareStatus();
 }
 
 function resetEditorState(tokens: DocToken[] = []) {
@@ -991,7 +1065,11 @@ function resetEditorState(tokens: DocToken[] = []) {
   renderDocument(0, 0, { focusEditor: false });
 }
 
-function openNote(id: bigint) {
+function openNote(id: number) {
+  if (dirty && !conflict) {
+    autosaveNow();
+  }
+
   const note = allNotes.find((n) => n.id === id);
 
   if (!note) {
@@ -999,16 +1077,33 @@ function openNote(id: bigint) {
   }
 
   activeNoteId = id;
+  activeNoteVersion = noteVersion(note);
   noteTitle.value = note.title;
   resetEditorState(deserializeDoc(note.content, note.footnotes));
+  dirty = false;
+  conflict = false;
+  lastSavedKey = noteRowKey(note);
+  lastSentSaveKey = null;
+  pendingAutosaveAfterFlight = false;
   showEditor(true);
   renderDocument(0, 0, { focusEditor: false });
+  setEditing(false);
+  renderShareStatus();
   renderList();
+  setSidebarOpen(false);
 }
 
 function clearEditor() {
+  window.clearTimeout(autosaveTimer);
   activeNoteId = null;
+  activeNoteVersion = null;
   noteTitle.value = '';
+  dirty = false;
+  conflict = false;
+  lastSavedKey = '';
+  lastSentSaveKey = null;
+  pendingAutosaveAfterFlight = false;
+  setEditing(false);
   resetEditorState();
   showEditor(false);
   renderList();
@@ -1037,9 +1132,7 @@ function renderList() {
         return haystack.includes(q);
       })
     : allNotes;
-  const sorted = [...filtered].sort((a, b) =>
-    Number(b.updatedAt.microsSinceUnixEpoch - a.updatedAt.microsSinceUnixEpoch)
-  );
+  const sorted = [...filtered].sort((a, b) => b.updatedAt - a.updatedAt);
 
   notesList.replaceChildren();
 
@@ -1075,25 +1168,25 @@ function upsertNote(note: NoteRow) {
   }
 }
 
-function currentSavePayload() {
+function currentSavePayload(): SavePayload | null {
   const title = noteTitle.value.trim();
+  const serialized = serializeDoc();
+  const hasBody =
+    serialized.content.trim().length > 0 ||
+    serialized.footnotes.some((footnote) => footnote.text.trim().length > 0);
 
-  if (!title) {
-    setStatus('Title is required.', 'error');
-    noteTitle.focus();
+  if (!title && activeNoteId === null && !hasBody) {
     return null;
   }
 
-  const serialized = serializeDoc();
-
   return {
-    title,
+    title: title || UNTITLED_TITLE,
     content: serialized.content,
     footnotes: serialized.footnotesJson,
   };
 }
 
-function savePayloadKey(payload: { title: string; content: string; footnotes: string }) {
+function savePayloadKey(payload: SavePayload) {
   return JSON.stringify(payload);
 }
 
@@ -1105,12 +1198,228 @@ function noteRowKey(note: NoteRow) {
   });
 }
 
-function noteTable() {
-  if (!conn) {
-    throw new Error('SpacetimeDB connection is not initialized.');
+function noteVersion(note: NoteRow) {
+  return note.version ?? 1;
+}
+
+function renderShareStatus() {
+  if (activeNoteId === null || editorForm.classList.contains('hidden')) {
+    collaborationStatus.textContent = '';
+    btnShare.classList.add('hidden');
+    return;
   }
 
-  return conn.db.note;
+  btnShare.classList.remove('hidden');
+  const note = allNotes.find((n) => n.id === activeNoteId);
+
+  if (note && note.publicToken) {
+    collaborationStatus.textContent = 'Public read-only link active';
+    btnShare.textContent = 'Sharing';
+    btnShare.classList.add('active');
+  } else {
+    collaborationStatus.textContent = 'Private';
+    btnShare.textContent = 'Share';
+    btnShare.classList.remove('active');
+  }
+}
+
+function shareUrlForToken(token: string) {
+  return `${window.location.origin}/s/${token}`;
+}
+
+async function copyToClipboard(text: string) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function toggleShare() {
+  if (activeNoteId === null) {
+    return;
+  }
+
+  const note = allNotes.find((n) => n.id === activeNoteId);
+
+  if (!note) {
+    return;
+  }
+
+  try {
+    if (note.publicToken) {
+      const keepSharing = confirm(
+        'This note has a public read-only link.\n\nOK = copy the link again\nCancel = make the note private'
+      );
+
+      if (keepSharing) {
+        const copied = await copyToClipboard(shareUrlForToken(note.publicToken));
+        setStatus(copied ? 'Public link copied to clipboard.' : shareUrlForToken(note.publicToken), 'success');
+      } else {
+        await api.unshareNote(activeNoteId);
+        note.publicToken = null;
+        renderShareStatus();
+        setStatus('Note is now private.', 'success');
+      }
+      return;
+    }
+
+    const { publicToken } = await api.shareNote(activeNoteId);
+    note.publicToken = publicToken;
+    renderShareStatus();
+    const copied = await copyToClipboard(shareUrlForToken(publicToken));
+    setStatus(
+      copied ? 'Public read-only link copied to clipboard.' : shareUrlForToken(publicToken),
+      'success'
+    );
+  } catch (err) {
+    setStatus(`Share failed: ${err instanceof Error ? err.message : String(err)}`, 'error');
+  }
+}
+
+function setEditing(isEditing: boolean) {
+  window.clearTimeout(editingIdleTimer);
+  activeIsEditing = isEditing;
+
+  if (isEditing) {
+    editingIdleTimer = window.setTimeout(() => setEditing(false), EDITING_IDLE_MS);
+  }
+}
+
+function noteIsEditable() {
+  return !editorForm.classList.contains('hidden');
+}
+
+function markDirty() {
+  if (!noteIsEditable()) {
+    return;
+  }
+
+  dirty = true;
+  setEditing(true);
+  scheduleAutosave();
+  updateSaveIndicator();
+}
+
+function scheduleAutosave(delay = AUTOSAVE_DELAY_MS) {
+  window.clearTimeout(autosaveTimer);
+
+  if (conflict) {
+    updateSaveIndicator();
+    return;
+  }
+
+  autosaveTimer = window.setTimeout(() => {
+    autosaveNow();
+  }, delay);
+}
+
+function enterConflict(message: string) {
+  conflict = true;
+  dirty = true;
+  pendingAutosaveAfterFlight = false;
+  setSaveInFlight(false);
+  setStatus(message, 'error');
+  updateSaveIndicator();
+}
+
+async function autosaveNow() {
+  window.clearTimeout(autosaveTimer);
+
+  if (conflict) {
+    updateSaveIndicator();
+    return;
+  }
+
+  const payload = currentSavePayload();
+
+  if (!payload) {
+    dirty = false;
+    lastSavedKey = '';
+    updateSaveIndicator();
+    return;
+  }
+
+  const key = savePayloadKey(payload);
+
+  if (activeNoteId !== null && key === lastSavedKey && !dirty) {
+    updateSaveIndicator();
+    return;
+  }
+
+  if (saveInFlight) {
+    pendingAutosaveAfterFlight = true;
+    updateSaveIndicator();
+    return;
+  }
+
+  setSaveInFlight(true);
+  lastSentSaveKey = key;
+
+  try {
+    if (activeNoteId === null) {
+      const note = await api.createNote(payload);
+      connected = true;
+      upsertNote(note);
+      activeNoteId = note.id;
+      activeNoteVersion = noteVersion(note);
+      noteTitle.value = note.title;
+      finishSuccessfulSave(note);
+      renderShareStatus();
+      renderList();
+      return;
+    }
+
+    if (activeNoteVersion === null) {
+      enterConflict('Cannot autosave because the note version is unknown. Reload the note.');
+      return;
+    }
+
+    const note = await api.updateNote(activeNoteId, payload, activeNoteVersion);
+    connected = true;
+    upsertNote(note);
+    finishSuccessfulSave(note);
+    renderList();
+  } catch (err) {
+    if (err instanceof ConflictError) {
+      enterConflict(err.message);
+      return;
+    }
+
+    if (err instanceof UnauthorizedError) {
+      connected = false;
+      setSaveInFlight(false);
+      showSignin();
+      return;
+    }
+
+    connected = navigator.onLine;
+    setSaveInFlight(false);
+    setStatus(`Autosave failed: ${err instanceof Error ? err.message : String(err)}`, 'error');
+    updateSaveIndicator();
+  }
+}
+
+function finishSuccessfulSave(note: NoteRow) {
+  const savedKey = noteRowKey(note);
+
+  activeNoteVersion = noteVersion(note);
+  lastSavedKey = savedKey;
+  setSaveInFlight(false);
+
+  const currentPayload = currentSavePayload();
+  const currentKey = currentPayload ? savePayloadKey(currentPayload) : '';
+
+  dirty = currentKey !== savedKey;
+
+  if (pendingAutosaveAfterFlight || dirty) {
+    pendingAutosaveAfterFlight = false;
+    scheduleAutosave();
+  } else {
+    lastSentSaveKey = null;
+    updateSaveIndicator();
+  }
 }
 
 function handleBeforeInput(event: InputEvent) {
@@ -1232,46 +1541,30 @@ function handleKeyDown(event: KeyboardEvent) {
 }
 
 btnNew.addEventListener('click', () => {
+  if (dirty && !conflict) {
+    autosaveNow();
+  }
+
   activeNoteId = null;
+  activeNoteVersion = null;
   noteTitle.value = '';
   nextNoteId = 1;
+  dirty = false;
+  conflict = false;
+  lastSavedKey = '';
+  lastSentSaveKey = null;
+  pendingAutosaveAfterFlight = false;
   resetEditorState();
   showEditor(true);
+  setEditing(false);
+  renderShareStatus();
+  setSidebarOpen(false);
   noteTitle.focus();
   renderList();
 });
 
-btnSave.addEventListener('click', () => {
-  if (saveInFlight) {
-    return;
-  }
-
-  if (!conn) {
-    setStatus('Not connected to SpacetimeDB yet.', 'error');
-    return;
-  }
-
-  const payload = currentSavePayload();
-
-  if (!payload) {
-    return;
-  }
-
-  setSaveInFlight(true);
-
-  if (activeNoteId === null) {
-    pendingCreate = true;
-    pendingCreateKey = savePayloadKey(payload);
-    conn.reducers.createNote(payload);
-    setStatus('Note created.', 'success');
-  } else {
-    conn.reducers.updateNote({ id: activeNoteId, ...payload });
-    setStatus('Note saved.', 'success');
-  }
-});
-
 btnDelete.addEventListener('click', () => {
-  if (activeNoteId === null || !conn) {
+  if (activeNoteId === null) {
     return;
   }
 
@@ -1279,17 +1572,54 @@ btnDelete.addEventListener('click', () => {
     return;
   }
 
-  conn.reducers.deleteNote({ id: activeNoteId });
-  clearEditor();
-  setStatus('Note deleted.', 'success');
+  const id = activeNoteId;
+
+  void api.deleteNote(id)
+    .then(() => {
+      allNotes = allNotes.filter((existing) => existing.id !== id);
+      clearEditor();
+      setStatus('Note deleted.', 'success');
+    })
+    .catch((err: unknown) => {
+      if (err instanceof UnauthorizedError) {
+        showSignin();
+        return;
+      }
+      setStatus(`Delete failed: ${err instanceof Error ? err.message : String(err)}`, 'error');
+    });
 });
 
+btnShare.addEventListener('click', () => {
+  void toggleShare();
+});
+
+btnLogout.addEventListener('click', () => {
+  void api.logout().finally(() => {
+    window.location.reload();
+  });
+});
+
+sidebarToggle.addEventListener('click', () => setSidebarOpen(!sidebarOpen));
+sidebarBackdrop.addEventListener('click', () => setSidebarOpen(false));
 searchInput.addEventListener('input', renderList);
+noteTitle.addEventListener('input', markDirty);
+noteTitle.addEventListener('focus', () => {
+  if (activeNoteId !== null) {
+    setEditing(true);
+  }
+});
+noteTitle.addEventListener('blur', () => setEditing(false));
 editor.addEventListener('beforeinput', (event) => handleBeforeInput(event as InputEvent));
 editor.addEventListener('paste', handlePaste);
 editor.addEventListener('copy', handleCopy);
 editor.addEventListener('cut', handleCut);
 editor.addEventListener('keydown', handleKeyDown);
+editor.addEventListener('focus', () => {
+  if (activeNoteId !== null) {
+    setEditing(true);
+  }
+});
+editor.addEventListener('blur', () => setEditing(false));
 editor.addEventListener('scroll', updateFooterSoon);
 showAllButton.addEventListener('click', openAllFootnotesModal);
 closeModalButton.addEventListener('click', closeAllFootnotesModal);
@@ -1318,63 +1648,89 @@ document.addEventListener('selectionchange', () => {
 document.addEventListener('keydown', (event) => {
   if (event.key === 'Escape' && !modalBackdrop.hidden) {
     closeAllFootnotesModal();
+    return;
+  }
+
+  if (event.key === 'Escape' && sidebarOpen) {
+    setSidebarOpen(false);
   }
 });
 
-window.addEventListener('resize', updateFooterSoon);
+window.addEventListener('resize', () => {
+  updateFooterSoon();
 
-conn = DbConnection.builder()
-  .withUri(SPACETIMEDB_URI)
-  .withDatabaseName(DB_NAME)
-  .withToken(localStorage.getItem(TOKEN_KEY) ?? undefined)
-  .onConnect((c: DbConnection, _identity: unknown, token: string) => {
-    localStorage.setItem(TOKEN_KEY, token);
-    c.subscriptionBuilder()
-      .onApplied(() => {
-        renderList();
-      })
-      .subscribe('SELECT * FROM note');
-  })
-  .onDisconnect(() => setStatus('Disconnected from SpacetimeDB.', 'error'))
-  .onConnectError((_ctx: unknown, err: unknown) => {
-    setStatus(`Connection error: ${err instanceof Error ? err.message : String(err)}`, 'error');
-  })
-  .build();
-
-noteTable().onInsert((_ctx: unknown, note: NoteRow) => {
-  upsertNote(note);
-
-  const isPendingCreate = pendingCreate && pendingCreateKey === noteRowKey(note);
-
-  if (isPendingCreate) {
-    pendingCreate = false;
-    pendingCreateKey = null;
-    setSaveInFlight(false);
-    openNote(note.id);
-  } else {
-    renderList();
+  if (!isMobileSidebar()) {
+    setSidebarOpen(false);
+  }
+});
+window.addEventListener('beforeunload', () => {
+  if (dirty && !conflict) {
+    void autosaveNow();
   }
 });
 
-noteTable().onUpdate((_ctx: unknown, _old: NoteRow, updated: NoteRow) => {
-  upsertNote(updated);
+function showSignin() {
+  connected = false;
+  currentUser = null;
+  signinScreen.classList.remove('hidden');
+  document.body.classList.add('signed-out');
+  updateSaveIndicator();
+}
 
-  if (activeNoteId === updated.id) {
-    setSaveInFlight(false);
+function renderUserBadge() {
+  if (!currentUser) {
+    userBadge.textContent = '';
+    btnLogout.classList.add('hidden');
+    return;
+  }
+
+  userBadge.textContent = currentUser.name || currentUser.login;
+  btnLogout.classList.remove('hidden');
+}
+
+async function bootstrap() {
+  showEditor(false);
+
+  let user: ApiUser | null = null;
+
+  try {
+    user = await api.getCurrentUser();
+  } catch (err) {
+    setStatus(
+      `Could not reach the server: ${err instanceof Error ? err.message : String(err)}`,
+      'error'
+    );
+    connected = false;
+    updateSaveIndicator();
+    return;
+  }
+
+  if (!user) {
+    showSignin();
+    return;
+  }
+
+  currentUser = user;
+  connected = true;
+  signinScreen.classList.add('hidden');
+  document.body.classList.remove('signed-out');
+  renderUserBadge();
+
+  try {
+    allNotes = await api.getNotes();
+  } catch (err) {
+    if (err instanceof UnauthorizedError) {
+      showSignin();
+      return;
+    }
+    setStatus(
+      `Could not load notes: ${err instanceof Error ? err.message : String(err)}`,
+      'error'
+    );
   }
 
   renderList();
-});
+  updateSaveIndicator();
+}
 
-noteTable().onDelete((_ctx: unknown, note: NoteRow) => {
-  allNotes = allNotes.filter((existing) => existing.id !== note.id);
-  setSaveInFlight(false);
-
-  if (activeNoteId === note.id) {
-    clearEditor();
-  } else {
-    renderList();
-  }
-});
-
-showEditor(false);
+void bootstrap();

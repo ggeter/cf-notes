@@ -1,6 +1,6 @@
 node_modules/
-spacetimedb/node_modules/
-spacetimedb/dist/
+dist/
+.dev.vars
 .omd/
 .factory/
 .wrangler/
