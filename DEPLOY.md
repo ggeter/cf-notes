@@ -155,8 +155,14 @@ npm run typecheck:worker      # tsc -p worker/tsconfig.json
 ### Full validate
 
 ```bash
-npm test                      # build:frontend + typecheck:worker
+npm test                      # build + typecheck:worker + unit tests (vitest, worker/test/)
+npm run test:unit             # unit tests only
 ```
+
+### CI
+
+GitHub Actions (`.github/workflows/test.yml`) runs `npm ci && npm test` on every push to
+`main` and on pull requests.
 
 ### Local development
 

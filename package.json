@@ -12,7 +12,8 @@
     "deploy": "npm run build && wrangler deploy",
     "db:migrate:local": "wrangler d1 migrations apply notes-db --local",
     "db:migrate": "wrangler d1 migrations apply notes-db --remote",
-    "test": "npm run build && npm run typecheck:worker"
+    "test:unit": "vitest run",
+    "test": "npm run build && npm run typecheck:worker && npm run test:unit"
   },
   "keywords": [],
   "author": "",
@@ -25,6 +26,7 @@
     "@cloudflare/workers-types": "^4.20241106.0",
     "esbuild": "^0.25.12",
     "typescript": "~5.6.2",
+    "vitest": "^4.1.10",
     "wrangler": "^4.92.0"
   }
 }
